@@ -1,0 +1,11 @@
+LICENSE
+README.md
+pyproject.toml
+src/llm_thought_strip/__init__.py
+src/llm_thought_strip/core.py
+src/llm_thought_strip/py.typed
+src/llm_thought_strip.egg-info/PKG-INFO
+src/llm_thought_strip.egg-info/SOURCES.txt
+src/llm_thought_strip.egg-info/dependency_links.txt
+src/llm_thought_strip.egg-info/top_level.txt
+tests/test_strip.py
