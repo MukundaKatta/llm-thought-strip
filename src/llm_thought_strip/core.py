@@ -39,6 +39,71 @@ class StripResult:
 _DEFAULT_TAGS = ("thinking", "think", "scratchpad", "reasoning", "thought")
 
 
+def _strip_one_tag(tag: str, text: str) -> tuple[str, list[str], int]:
+    """Strip every block of a single ``tag`` from ``text``.
+
+    Unlike a naive ``<tag>(.*?)</tag>`` regex, this is *nesting aware*: when the
+    same tag is nested (``<t>outer <t>inner</t> more</t>``) the entire outer
+    block is removed and captured as one thought, rather than matching the first
+    inner closing tag and leaving a dangling ``</t>`` behind.
+
+    Unclosed (malformed) opening tags with no matching closer are left untouched
+    so that stray ``<`` characters in normal prose are never silently deleted.
+
+    Returns:
+        A tuple of (cleaned_text, extracted_thoughts, blocks_removed).
+    """
+    open_re = re.compile(rf"<{re.escape(tag)}\s*>", re.IGNORECASE)
+    close_re = re.compile(rf"</{re.escape(tag)}\s*>", re.IGNORECASE)
+
+    out: list[str] = []
+    thoughts: list[str] = []
+    removed = 0
+    pos = 0
+    n = len(text)
+
+    while pos < n:
+        open_match = open_re.search(text, pos)
+        if open_match is None:
+            out.append(text[pos:])
+            break
+
+        # Emit everything before this opening tag verbatim.
+        out.append(text[pos:open_match.start()])
+
+        # Walk forward tracking nesting depth until the matching close tag.
+        depth = 1
+        content_start = open_match.end()
+        cursor = content_start
+        block_close_end: int | None = None
+        while cursor < n:
+            next_open = open_re.search(text, cursor)
+            next_close = close_re.search(text, cursor)
+            if next_close is None:
+                # Unclosed block — bail out, keep the original text intact.
+                break
+            if next_open is not None and next_open.start() < next_close.start():
+                depth += 1
+                cursor = next_open.end()
+                continue
+            depth -= 1
+            cursor = next_close.end()
+            if depth == 0:
+                block_close_end = cursor
+                thoughts.append(text[content_start:next_close.start()])
+                removed += 1
+                break
+
+        if block_close_end is None:
+            # Malformed/unclosed: keep the opening tag and everything after as-is.
+            out.append(text[open_match.start():])
+            break
+
+        pos = block_close_end
+
+    return "".join(out), thoughts, removed
+
+
 def strip_thoughts(
     text: str,
     *,
@@ -54,14 +119,21 @@ def strip_thoughts(
     - ``<reasoning>...</reasoning>``
     - ``<thought>...</thought>``
 
-    Nested and malformed tags (unclosed, interleaved) are handled gracefully —
-    we use a greedy regex that captures the innermost match and cleans up.
+    Matching is case-insensitive and nesting aware: a thinking block that nests
+    another block of the same tag is removed in its entirety, rather than
+    stopping at the first inner closing tag. Unclosed (malformed) opening tags
+    with no matching closer are left untouched so that stray ``<`` characters in
+    ordinary prose are never deleted.
 
     Args:
         text: the raw LLM response text.
         tags: tuple of tag names to strip. Default covers common thinking tags.
-        keep_whitespace: if False (default), collapse multiple blank lines left
-            behind by stripping into a single blank line.
+        keep_whitespace: if False (default), tidy up the whitespace left behind
+            by stripping: horizontal gaps where an inline block was removed are
+            collapsed to a single space, three-or-more consecutive newlines are
+            collapsed to a blank line, and leading/trailing whitespace is
+            trimmed. If True, the text is returned with the blocks removed but
+            no further whitespace normalisation.
 
     Returns:
         StripResult with cleaned text, extracted thoughts, and count.
@@ -71,21 +143,19 @@ def strip_thoughts(
     total_removed = 0
 
     for tag in tags:
-        pattern = re.compile(
-            rf"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>",
-            re.DOTALL | re.IGNORECASE,
-        )
-        while True:
-            match = pattern.search(result)
-            if not match:
-                break
-            thoughts.append(match.group(1))
-            result = result[: match.start()] + result[match.end() :]
-            total_removed += 1
+        result, tag_thoughts, removed = _strip_one_tag(tag, result)
+        thoughts.extend(tag_thoughts)
+        total_removed += removed
 
     if not keep_whitespace:
-        # Collapse 3+ consecutive newlines to 2
+        # Collapse a horizontal gap left by an inline removal (e.g. spaces or
+        # tabs on either side of where a block used to be) down to one space,
+        # but never touch newlines here.
+        result = re.sub(r"[ \t]{2,}", " ", result)
+        # Collapse 3+ consecutive newlines to a single blank line.
         result = re.sub(r"\n{3,}", "\n\n", result)
+        # Drop trailing horizontal whitespace at end of each line.
+        result = re.sub(r"[ \t]+\n", "\n", result)
         result = result.strip()
 
     return StripResult(
